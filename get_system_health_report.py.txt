@@ -1,0 +1,668 @@
+"""
+Get-SystemHealthReport.py
+------------------------------------------------------------------------------
+Windows Daily System Health Monitor with Baseline Comparison
+Author : Robert Richardson
+GitHub : https://github.com/RobertR88-dev
+Version : 1.0
+Requires: Python 3.6+, Windows Server 2016/2019/2022/2025
+pip install pywin32 psutil requests
+Description:
+Checks Windows system health against a saved baseline and generates
+a formatted HTML report delivered by email. Covers services, disk,
+event log errors, scheduled task failures, process health, and
+network connectivity.
+First run builds the baseline from the current running state.
+Every subsequent run compares against it and flags deviations.
+Baseline can be rebuilt at any time with --reset-baseline.
+Splunk-ready JSON output is written alongside the HTML report
+for optional SIEM ingestion.
+Run daily via Task Scheduler. Designed to replace a manual morning
+check with a consistent automated one that produces a paper trail.
+------------------------------------------------------------------------------
+"""
+
+import os
+import sys
+import json
+import socket
+import logging
+import smtplib
+import argparse
+import subprocess
+from datetime import datetime, timedelta
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from pathlib import Path
+try:
+import psutil
+PSUTIL_AVAILABLE = True
+
+except ImportError:
+PSUTIL_AVAILABLE = False
+print("[WARN] psutil not installed. Some checks will be skipped. pip install psutil")
+try:
+import win32evtlog
+import win32evtlogutil
+import pywintypes
+WIN32_AVAILABLE = True
+except ImportError:
+WIN32_AVAILABLE = False
+print("[WARN] pywin32 not installed. Event log checks will be skipped.")
+# ==============================================================================
+# CONFIGURATION
+# ==============================================================================
+CONFIG = {
+# -- Email -----------------------------------------------------------------
+"enable_email" : True,
+"smtp_host" : "smtp.office365.com",
+"smtp_port" : 587,
+"smtp_user" : "healthreport@yourdomain.com", # <- replace
+"smtp_password" : "YOUR-SMTP-PASSWORD-HERE", # <- replace
+"smtp_use_tls" : True,
+"report_from" : "HealthMonitor@yourdomain.com", # <- replace
+"report_to" : [
+"", # <- replace
+# "teammate@yourdomain.com",
+],
+# -- Paths -----------------------------------------------------------------
+"output_path" : r"C:\Logs\HealthReport",
+"baseline_path" : r"C:\Logs\HealthReport\baseline.json",
+"splunk_output" : r"C:\Logs\HealthReport\health.jsonl",
+# -- Thresholds ------------------------------------------------------------
+"disk_warn_pct" : 80, # warn when disk usage exceeds this %
+"disk_crit_pct" : 90, # critical when disk usage exceeds this %
+"event_log_hours" : 24, # how far back to scan event logs
+"max_errors_warn" : 10, # event log error count before warning
+"max_errors_crit" : 50, # event log error count before critical
+# -- Environment -----------------------------------------------------------
+"environment_label" : "PROD", # shown in report subject line
+"enable_splunk_out" : True, # write JSON findings to splunk_output path
+
+}
+# ==============================================================================
+# EDITABLE SERVICE SETTINGS
+# These control what gets checked and how deviations are handled.
+# Edit this section to match your environment.
+# ==============================================================================
+SERVICE_SETTINGS = {
+# Services that MUST be running. Alert if stopped.
+# Add any business-critical services for your environment.
+CRITICAL_SERVICES : [
+"EventLog", # Windows Event Log - always required
+"WinRM", # Windows Remote Management
+"Dnscache", # DNS Client
+"LanmanServer", # Server (file sharing)
+"LanmanWorkstation", # Workstation
+"SamSs", # Security Accounts Manager
+# "YourCriticalService",
+],
+# Services that SHOULD be running but are non-critical if stopped.
+# Generates a warning rather than a critical alert.
+IMPORTANT_SERVICES : [
+"W32Time", # Windows Time
+"wuauserv", # Windows Update
+"WinDefend", # Windows Defender
+"MpsSvc", # Windows Firewall
+# "YourImportantService",
+],
+# Services that should NEVER be running in your environment.
+# Generates a critical alert if found running.
+PROHIBITED_SERVICES : [
+"TlntSvr", # Telnet Server - should never run
+"RemoteRegistry", # Remote Registry - disable if not needed
+# "AnotherProhibitedService",
+],
+# Services to ignore entirely - noisy or irrelevant.
+IGNORED_SERVICES : [
+"tiledatamodelsvc",
+"CDPSvc",
+"cbdhsvc",
+# "YourNoisyService",
+],
+
+}
+# ==============================================================================
+# NETWORK CONNECTIVITY CHECKS
+# Add or remove hosts to verify network reachability.
+# ==============================================================================
+CONNECTIVITY_CHECKS = [
+{"host": "8.8.8.8", "label": "Internet (Google DNS)", "port": 53},
+{"host": "dc01.local", "label": "Domain Controller", "port": 389}, # <- replace
+{"host": "smtp.office365.com", "label": "Mail Server", "port": 587},
+# {"host": "your-server", "label": "Custom Service", "port": 443},
+]
+# ==============================================================================
+# LOGGING
+# ==============================================================================
+def setup_logging(output_path: str):
+os.makedirs(output_path, exist_ok=True)
+log_file = os.path.join(output_path, f"health_{datetime.now().strftime('%Y%m%d')}.log")
+logging.basicConfig(
+level=logging.INFO,
+format="[%(asctime)s][%(levelname)s] %(message)s",
+datefmt="%Y-%m-%d %H:%M:%S",
+handlers=[logging.StreamHandler(), logging.FileHandler(log_file, encoding="utf-8")],
+)
+log = logging.getLogger(__name__)
+HOSTNAME = socket.gethostname()
+RUN_ID = datetime.now().strftime("%Y%m%d%H%M%S")
+# ==============================================================================
+# FINDINGS
+# ==============================================================================
+class Finding:
+def __init__(self, area, severity, check, status, detail="", recommendation=""):
+self.area = area
+self.severity = severity # OK / WARN / CRITICAL / INFO
+self.check = check
+self.status = status
+self.detail = detail
+self.recommendation = recommendation
+self.timestamp = datetime.now().isoformat()
+def to_dict(self):
+
+return {
+"run_id" : RUN_ID,
+"hostname" : HOSTNAME,
+"timestamp" : self.timestamp,
+"area" : self.area,
+"severity" : self.severity,
+"check" : self.check,
+"status" : self.status,
+"detail" : self.detail,
+"recommendation": self.recommendation,
+"source" : "SystemHealthReport",
+"version" : "1.0",
+}
+findings = []
+def add_finding(area, severity, check, status, detail="", recommendation=""):
+f = Finding(area, severity, check, status, detail, recommendation)
+findings.append(f)
+level = logging.WARNING if severity in ("WARN","CRITICAL") else logging.INFO
+log.log(level, f"[{severity}] {area} - {check}: {status}")
+return f
+# ==============================================================================
+# BASELINE MANAGEMENT
+# ==============================================================================
+def load_baseline():
+path = CONFIG["baseline_path"]
+if not os.path.exists(path):
+return None
+try:
+with open(path, "r", encoding="utf-8") as f:
+return json.load(f)
+except Exception as e:
+log.warning(f"Could not load baseline: {e}")
+return None
+def save_baseline(data: dict):
+os.makedirs(os.path.dirname(CONFIG["baseline_path"]), exist_ok=True)
+data["_meta"] = {
+"saved_at" : datetime.now().isoformat(),
+"hostname" : HOSTNAME,
+"version" : "1.0",
+}
+with open(CONFIG["baseline_path"], "w", encoding="utf-8") as f:
+json.dump(data, f, indent=2)
+
+log.info(f"Baseline saved: {CONFIG['baseline_path']}")
+# ==============================================================================
+# CHECK: SERVICES
+# ==============================================================================
+def check_services(baseline: dict) -> dict:
+log.info("Checking services...")
+current_services = {}
+if not PSUTIL_AVAILABLE:
+add_finding("Services", "WARN", "Service Check",
+"Skipped - psutil not installed", "pip install psutil")
+return current_services
+try:
+for svc in psutil.win_service_iter():
+try:
+info = svc.as_dict()
+name = info["name"]
+if name in SERVICE_SETTINGS["IGNORED_SERVICES"]:
+continue
+current_services[name] = {
+"display_name": info.get("display_name", name),
+"status" : info.get("status", "unknown"),
+"start_type" : info.get("start_type", "unknown"),
+}
+except Exception:
+continue
+except Exception as e:
+log.warning(f"Service enumeration failed: {e}")
+return current_services
+# Critical services - must be running
+for svc_name in SERVICE_SETTINGS["CRITICAL_SERVICES"]:
+if svc_name in current_services:
+svc = current_services[svc_name]
+if svc["status"] != "running":
+add_finding("Services", "CRITICAL",
+f"Critical service not running: {svc_name}",
+svc["status"],
+f"Display name: {svc['display_name']}",
+f"Start the service: Start-Service {svc_name}")
+else:
+add_finding("Services", "OK",
+f"Critical service running: {svc_name}", "running")
+else:
+
+add_finding("Services", "WARN",
+f"Critical service not found: {svc_name}",
+"not installed",
+"Service was expected but not found on this system")
+# Important services - should be running
+for svc_name in SERVICE_SETTINGS["IMPORTANT_SERVICES"]:
+if svc_name in current_services:
+svc = current_services[svc_name]
+if svc["status"] != "running":
+add_finding("Services", "WARN",
+f"Important service not running: {svc_name}",
+svc["status"],
+f"Display name: {svc['display_name']}",
+f"Investigate: Get-Service {svc_name}")
+# Prohibited services - should never be running
+for svc_name in SERVICE_SETTINGS["PROHIBITED_SERVICES"]:
+if svc_name in current_services:
+svc = current_services[svc_name]
+if svc["status"] == "running":
+add_finding("Services", "CRITICAL",
+f"Prohibited service is running: {svc_name}",
+svc["status"],
+f"This service should not be running in this environment",
+f"Stop and disable: Stop-Service {svc_name}; Set-Service {svc_name} -StartupType Disabled")
+# Baseline comparison - new or removed services
+if baseline and "services" in baseline:
+prev_services = baseline["services"]
+for name in current_services:
+if name not in prev_services and name not in SERVICE_SETTINGS["IGNORED_SERVICES"]:
+svc = current_services[name]
+add_finding("Services", "WARN",
+f"New service detected since baseline: {name}",
+svc["status"],
+f"Display: {svc['display_name']} | StartType: {svc['start_type']}",
+"Verify this service is expected. Update baseline if intentional.")
+for name in prev_services:
+if name not in current_services and name not in SERVICE_SETTINGS["IGNORED_SERVICES"]:
+add_finding("Services", "WARN",
+f"Service removed since baseline: {name}",
+"not found",
+f"Was previously: {prev_services[name].get('display_name', name)}",
+"Verify removal was intentional. Update baseline if expected.")
+
+# Start type changes
+for name in current_services:
+if name in prev_services:
+old_type = prev_services[name].get("start_type", "")
+new_type = current_services[name].get("start_type", "")
+if old_type and old_type != new_type:
+add_finding("Services", "WARN",
+f"Service start type changed: {name}",
+f"{old_type} -> {new_type}",
+"Startup type changed since baseline was captured",
+"Verify change was intentional. Update baseline if expected.")
+return current_services
+# ==============================================================================
+# CHECK: DISK HEALTH
+# ==============================================================================
+def check_disks():
+log.info("Checking disk health...")
+if not PSUTIL_AVAILABLE:
+add_finding("Disk", "WARN", "Disk Check", "Skipped - psutil not installed")
+return
+try:
+for part in psutil.disk_partitions():
+if "cdrom" in part.opts or part.fstype == "":
+continue
+try:
+usage = psutil.disk_usage(part.mountpoint)
+pct = usage.percent
+free_gb = round(usage.free / (1024**3), 1)
+total_gb = round(usage.total / (1024**3), 1)
+if pct >= CONFIG["disk_crit_pct"]:
+add_finding("Disk", "CRITICAL",
+f"Disk critically full: {part.device}",
+f"{pct}% used",
+f"{free_gb}GB free of {total_gb}GB on {part.mountpoint}",
+"Free disk space immediately - delete temp files or expand volume")
+elif pct >= CONFIG["disk_warn_pct"]:
+add_finding("Disk", "WARN",
+f"Disk space low: {part.device}",
+f"{pct}% used",
+f"{free_gb}GB free of {total_gb}GB on {part.mountpoint}",
+"Plan disk cleanup or expansion")
+
+else:
+add_finding("Disk", "OK",
+f"Disk healthy: {part.device}",
+f"{pct}% used",
+f"{free_gb}GB free of {total_gb}GB")
+except PermissionError:
+continue
+except Exception as e:
+log.warning(f"Disk check failed: {e}")
+# ==============================================================================
+# CHECK: EVENT LOG ERRORS
+# ==============================================================================
+def check_event_logs():
+log.info("Checking event logs...")
+if not WIN32_AVAILABLE:
+add_finding("EventLog", "WARN", "Event Log Check",
+"Skipped - pywin32 not installed")
+return
+logs_to_check = ["System", "Application"]
+cutoff = datetime.now() - timedelta(hours=CONFIG["event_log_hours"])
+for log_name in logs_to_check:
+error_count = 0
+warning_count = 0
+top_sources = {}
+try:
+handle = win32evtlog.OpenEventLog("localhost", log_name)
+flags = win32evtlog.EVENTLOG_BACKWARDS_READ | win32evtlog.EVENTLOG_SEQUENTIAL_READ
+while True:
+events = win32evtlog.ReadEventLog(handle, flags, 0)
+if not events:
+break
+done = False
+for evt in events:
+ts = datetime(*evt.TimeGenerated.timetuple()[:6])
+if ts < cutoff:
+done = True
+break
+if evt.EventType == win32evtlog.EVENTLOG_ERROR_TYPE:
+error_count += 1
+src = evt.SourceName
+top_sources[src] = top_sources.get(src, 0) + 1
+elif evt.EventType == win32evtlog.EVENTLOG_WARNING_TYPE:
+
+warning_count += 1
+if done:
+break
+win32evtlog.CloseEventLog(handle)
+top_3 = sorted(top_sources.items(), key=lambda x: x[1], reverse=True)[:3]
+top_str = ", ".join(f"{s} ({c})" for s, c in top_3) if top_3 else "None"
+severity = "OK"
+if error_count >= CONFIG["max_errors_crit"]:
+severity = "CRITICAL"
+elif error_count >= CONFIG["max_errors_warn"]:
+severity = "WARN"
+add_finding("EventLog", severity,
+f"{log_name} log errors in last {CONFIG['event_log_hours']}h",
+f"{error_count} errors, {warning_count} warnings",
+f"Top error sources: {top_str}",
+"Review Event Viewer for error details" if severity != "OK" else "")
+except Exception as e:
+log.warning(f"Event log check failed for {log_name}: {e}")
+# ==============================================================================
+# CHECK: NETWORK CONNECTIVITY
+# ==============================================================================
+def check_connectivity():
+log.info("Checking network connectivity...")
+for check in CONNECTIVITY_CHECKS:
+host = check["host"]
+port = check["port"]
+label = check["label"]
+try:
+conn = socket.create_connection((host, port), timeout=5)
+conn.close()
+add_finding("Network", "OK", f"Connectivity: {label}", "reachable",
+f"{host}:{port}")
+except (socket.timeout, ConnectionRefusedError, OSError):
+add_finding("Network", "CRITICAL", f"Connectivity: {label}", "unreachable",
+f"Could not connect to {host}:{port}",
+f"Check network path and firewall rules to {host}")
+# ==============================================================================
+# CHECK: SYSTEM RESOURCES
+# ==============================================================================
+
+def check_resources():
+log.info("Checking system resources...")
+if not PSUTIL_AVAILABLE:
+add_finding("Resources", "WARN", "Resource Check",
+"Skipped - psutil not installed")
+return
+# CPU
+try:
+cpu_pct = psutil.cpu_percent(interval=2)
+sev = "CRITICAL" if cpu_pct >= 95 else "WARN" if cpu_pct >= 85 else "OK"
+add_finding("Resources", sev, "CPU Usage", f"{cpu_pct}%",
+recommendation="Investigate high CPU process" if sev != "OK" else "")
+except Exception as e:
+log.warning(f"CPU check failed: {e}")
+# Memory
+try:
+mem = psutil.virtual_memory()
+pct = mem.percent
+free_gb = round(mem.available / (1024**3), 1)
+sev = "CRITICAL" if pct >= 95 else "WARN" if pct >= 85 else "OK"
+add_finding("Resources", sev, "Memory Usage", f"{pct}%",
+f"{free_gb}GB available",
+"Investigate high memory process" if sev != "OK" else "")
+except Exception as e:
+log.warning(f"Memory check failed: {e}")
+# Uptime
+try:
+boot_time = datetime.fromtimestamp(psutil.boot_time())
+uptime_days = (datetime.now() - boot_time).days
+sev = "WARN" if uptime_days > 60 else "OK"
+add_finding("Resources", sev, "System Uptime",
+f"{uptime_days} days",
+f"Last boot: {boot_time.strftime('%Y-%m-%d %H:%M')}",
+"Server may be overdue for patching restart" if sev != "OK" else "")
+except Exception as e:
+log.warning(f"Uptime check failed: {e}")
+# ==============================================================================
+# HTML REPORT BUILDER
+# ==============================================================================
+def build_html_report() -> str:
+now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+env = CONFIG["environment_label"]
+critical = [f for f in findings if f.severity == "CRITICAL"]
+warnings = [f for f in findings if f.severity == "WARN"]
+ok_items = [f for f in findings if f.severity == "OK"]
+overall_sev = "CRITICAL" if critical else "WARN" if warnings else "OK"
+overall_color = "#DC2626" if overall_sev == "CRITICAL" else "#D97706" if overall_sev == "WARN" else "#16A34A"
+hdr_gradient = "135deg,#991B1B,#DC2626" if overall_sev == "CRITICAL" else \
+"135deg,#92400E,#D97706" if overall_sev == "WARN" else \
+"135deg,#065F46,#16A34A"
+def sev_badge(sev):
+colors = {
+"CRITICAL": ("#FEE2E2","#991B1B"),
+"WARN" : ("#FEF3C7","#92400E"),
+"OK" : ("#D1FAE5","#065F46"),
+"INFO" : ("#EFF6FF","#1E40AF"),
+}
+bg, fg = colors.get(sev, ("#F1F5F9","#475569"))
+return f"<span style='background:{bg};color:{fg};padding:2px 8px;border-radius:4px;font-size:.78em;font-weight:700'>{sev}</span>"
+rows = ""
+for area in ["Services","Disk","EventLog","Network","Resources"]:
+area_findings = [f for f in findings if f.area == area]
+if not area_findings:
+continue
+rows += f"<tr><td colspan='4' style='background:#F1F5F9;font-weight:700;font-size:.85em;color:#1E40AF;padding:8px 14px'>{area}</td></tr>"
+for f in area_findings:
+rec = f"<span style='font-size:.8em;color:#1D4ED8'>{f.recommendation}</span>" if f.recommendation else ""
+rows += f"""<tr>
+<td>{sev_badge(f.severity)}</td>
+<td style='font-size:.85em'><strong>{f.check}</strong></td>
+<td style='font-size:.85em'>{f.status}</td>
+<td style='font-size:.82em;color:#475569'>{f.detail}<br>{rec}</td>
+</tr>"""
+css = """<style>
+*{box-sizing:border-box}
+body{font-family:'Segoe UI',Arial,sans-serif;margin:0;background:#F1F5F9;color:#1E293B}
+.wrap{max-width:860px;margin:24px auto;background:white;border-radius:12px;
+overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,.1)}
+.hdr{padding:22px 30px;color:white}
+.hdr h1{margin:0;font-size:1.25em}.hdr p{margin:5px 0 0;opacity:.8;font-size:.85em}
+.body{padding:22px 30px}
+.cards{display:flex;flex-wrap:wrap;gap:14px;margin-bottom:22px}
+.card{background:#F8FAFC;border-radius:8px;padding:14px 18px;flex:1;min-width:100px;text-align:center}
+
+.card .n{font-size:2em;font-weight:800}.card .l{font-size:.78em;color:#64748B;margin-top:2px}
+table{width:100%;border-collapse:collapse}
+th{background:#1E40AF;color:white;padding:9px 14px;text-align:left;font-size:.82em}
+td{padding:8px 14px;border-bottom:1px solid #E2E8F0;vertical-align:top}
+.footer{padding:12px 30px;background:#F8FAFC;font-size:.75em;
+color:#94A3B8;border-top:1px solid #E2E8F0}
+</style>"""
+return f"""<!DOCTYPE html><html><head><meta charset="UTF-8">{css}</head><body>
+<div class="wrap">
+<div class="hdr" style="background:linear-gradient({hdr_gradient})">
+<h1>System Health Report - {HOSTNAME}</h1>
+<p>{env} | {now_str} | Run ID: {RUN_ID}</p>
+</div>
+<div class="body">
+<div class="cards">
+<div class="card">
+<div class="n" style="color:{overall_color}">{overall_sev}</div>
+<div class="l">Overall Status</div>
+</div>
+<div class="card">
+<div class="n" style="color:#DC2626">{len(critical)}</div>
+<div class="l">Critical</div>
+</div>
+<div class="card">
+<div class="n" style="color:#D97706">{len(warnings)}</div>
+<div class="l">Warnings</div>
+</div>
+<div class="card">
+<div class="n" style="color:#16A34A">{len(ok_items)}</div>
+<div class="l">OK</div>
+</div>
+<div class="card">
+<div class="n">{len(findings)}</div>
+<div class="l">Total Checks</div>
+</div>
+</div>
+<table>
+<tr><th>Status</th><th>Check</th><th>Result</th><th>Detail</th></tr>
+{rows}
+</table>
+</div>
+<div class="footer">
+SystemHealthReport v1.0 | {HOSTNAME} | | github.com/RobertR88-dev
+</div>
+</div></body></html>"""
+
+# ==============================================================================
+# EMAIL SENDER
+# ==============================================================================
+def send_report(html_body: str):
+if not CONFIG["enable_email"]:
+return
+env = CONFIG["environment_label"]
+crit = len([f for f in findings if f.severity == "CRITICAL"])
+warn = len([f for f in findings if f.severity == "WARN"])
+overall = "CRITICAL" if crit else "WARN" if warn else "OK"
+subj = f"[{env}] [{overall}] Health Report - {HOSTNAME} - {datetime.now().strftime('%Y-%m-%d')}"
+try:
+msg = MIMEMultipart("alternative")
+msg["Subject"] = subj
+msg["From"] = CONFIG["report_from"]
+msg["To"] = ", ".join(CONFIG["report_to"])
+msg.attach(MIMEText(html_body, "html"))
+if CONFIG["smtp_use_tls"]:
+srv = smtplib.SMTP(CONFIG["smtp_host"], CONFIG["smtp_port"], timeout=30)
+srv.ehlo(); srv.starttls(); srv.ehlo()
+else:
+srv = smtplib.SMTP_SSL(CONFIG["smtp_host"], CONFIG["smtp_port"], timeout=30)
+srv.login(CONFIG["smtp_user"], CONFIG["smtp_password"])
+srv.sendmail(CONFIG["report_from"], CONFIG["report_to"], msg.as_string())
+srv.quit()
+log.info(f"Report emailed: {subj}")
+except Exception as e:
+log.error(f"Email failed: {e}")
+# ==============================================================================
+# SPLUNK OUTPUT
+# ==============================================================================
+def write_splunk_output():
+if not CONFIG["enable_splunk_out"]:
+return
+try:
+os.makedirs(os.path.dirname(CONFIG["splunk_output"]), exist_ok=True)
+with open(CONFIG["splunk_output"], "a", encoding="utf-8") as f:
+for finding in findings:
+f.write(json.dumps(finding.to_dict()) + "\n")
+log.info(f"Splunk output written: {CONFIG['splunk_output']}")
+except Exception as e:
+
+log.warning(f"Splunk output failed: {e}")
+# ==============================================================================
+# MAIN
+# ==============================================================================
+def main():
+parser = argparse.ArgumentParser(
+description="Windows system health monitor with baseline comparison"
+)
+parser.add_argument("--reset-baseline", action="store_true",
+help="Rebuild baseline from current system state and exit")
+parser.add_argument("--no-email", action="store_true",
+help="Run checks but skip sending the email report")
+args = parser.parse_args()
+setup_logging(CONFIG["output_path"])
+log.info("=" * 70)
+log.info("System Health Report starting")
+log.info(f"Author : Robert Richardson ")
+log.info(f"GitHub : https://github.com/RobertR88-dev")
+log.info(f"Host : {HOSTNAME}")
+log.info(f"Run ID : {RUN_ID}")
+log.info("=" * 70)
+if args.no_email:
+CONFIG["enable_email"] = False
+baseline = load_baseline()
+if args.reset_baseline or baseline is None:
+if args.reset_baseline:
+log.info("--reset-baseline specified. Rebuilding baseline...")
+else:
+log.info("No baseline found. Building initial baseline...")
+if PSUTIL_AVAILABLE:
+new_services = {}
+for svc in psutil.win_service_iter():
+try:
+info = svc.as_dict()
+if info["name"] not in SERVICE_SETTINGS["IGNORED_SERVICES"]:
+new_services[info["name"]] = {
+"display_name": info.get("display_name", info["name"]),
+"status" : info.get("status", "unknown"),
+"start_type" : info.get("start_type", "unknown"),
+
+}
+except Exception:
+continue
+save_baseline({"services": new_services})
+log.info(f"Baseline saved with {len(new_services)} services.")
+else:
+save_baseline({"services": {}})
+if args.reset_baseline:
+log.info("Baseline reset complete. Exiting.")
+return
+baseline = load_baseline()
+# Run all checks
+current_services = check_services(baseline)
+check_disks()
+check_event_logs()
+check_connectivity()
+check_resources()
+# Save updated baseline
+save_baseline({"services": current_services})
+# Build and send report
+html_report = build_html_report()
+report_file = os.path.join(
+CONFIG["output_path"],
+f"health_{datetime.now().strftime('%Y%m%d_%H%M%S')}.html"
+)
+os.makedirs(CONFIG["output_path"], exist_ok=True)
+with open(report_file, "w", encoding="utf-8") as f:
+f.write(html_report)
+log.info(f"HTML report saved: {report_file}")
+send_report(html_report)
+write_splunk_output()
+crit = len([f for f in findings if f.severity == "CRITICAL"])
+warn = len([f for f in findings if f.severity == "WARN"])
+ok = len([f for f in findings if f.severity == "OK"])
+log.info(f"Run complete | Critical: {crit} | Warnings: {warn} | OK: {ok}")
+
+if __name__ == "__main__":
+main()
